@@ -3,6 +3,7 @@ from .protos.embodied.perception.audio.zmqSTT_pb2 import zmqSTTRequest,zmqSTTRes
 import soundfile as sf
 import numpy as np
 import io
+import os
 import time
 import logging
 import concurrent.futures
@@ -10,7 +11,7 @@ import threading
 from .ai_factory import create_openai
 
 LOG_WAV=False
-OPENAI_MODEL='whisper-1'
+OPENAI_MODEL=os.getenv('MOXIE_TRANSCRIBE', 'whisper-1')
 
 logger = logging.getLogger(__name__)
 
@@ -57,19 +58,27 @@ class STTSession:
 
         try:
             client = self._parent.get_stt_client()
-            transcript = client.audio.transcriptions.create(
-                file=('test.wav', wav_bytes),
-                model=OPENAI_MODEL,
-                response_format="verbose_json",
-                timestamp_granularities=["segment"])
+            params = dict(file=('test.wav', wav_bytes), model=OPENAI_MODEL)
+            if OPENAI_MODEL == 'gpt-transcribe':
+                # JSON-only response; do not send unsupported segment options.
+                params.update(response_format="json", timeout=12.0,
+                              prompt="Conversational Hong Kong Cantonese, Mandarin and English, sometimes mixed. Transcribe the original words without translation. Use Traditional Chinese for Chinese speech.")
+            else:
+                params.update(response_format="verbose_json",
+                              timestamp_granularities=["segment"])
+            started = time.monotonic()
+            transcript = client.audio.transcriptions.create(**params)
             resp.speech = transcript.text
-            # Moxie needs phrase boundaries, not an alignment for every word.
-            segments = transcript.segments or []
-            min_start = min(d.start for d in segments) if segments else 0
-            max_end = max(d.end for d in segments) if segments else 0
+            # Legacy models supply phrase boundaries; JSON-only responses do not.
+            # In that case the PCM16 mono 16 kHz buffer span is an estimate,
+            # not an alignment. Empty transcription gets a zero-length span.
+            segments = getattr(transcript, 'segments', None) or []
+            min_start = min((d.start for d in segments), default=0)
+            fallback = len(self._stream_bytes) / 32000 if OPENAI_MODEL == 'gpt-transcribe' and transcript.text else 0
+            max_end = max((d.end for d in segments), default=fallback)
             resp.start_timestamp = self._start_ts + int(min_start*1000)
             resp.end_timestamp = self._start_ts + int(max_end*1000)
-            logger.info(f'STT-FINAL: {transcript.text}')
+            logger.info("STT provider elapsed_ms=%d", (time.monotonic()-started)*1000)
         except Exception as e:
             logger.warning(f'Exception handling openAI request: {e}')
             resp.error_code = 66
