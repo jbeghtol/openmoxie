@@ -115,6 +115,14 @@ class ChatModelTests(unittest.TestCase):
         self.session("gpt-6-astra").next_response("Hello", [])
         self.assert_reasoning_low_options(self.api.call_args.kwargs, "gpt-6-astra")
 
+    def test_sol_62_uses_low_effort_in_chat_and_summary(self):
+        model = "gpt-6.2-sol"
+        session = self.session(model)
+        session.next_response("Hello", [])
+        self.assert_reasoning_low_options(self.api.call_args.kwargs, model)
+        session.summarize(append_transcript=False)
+        self.assert_reasoning_low_options(self.api.call_args.kwargs, model)
+
     def test_luna_summary(self):
         text = self.session("gpt-6-luna").summarize(append_transcript=False)
         self.assertEqual(text, "Hello, Moxie!")
