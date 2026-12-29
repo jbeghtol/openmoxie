@@ -7,7 +7,7 @@ import time
 import logging
 import concurrent.futures
 import threading
-from .ai_factory import create_openai
+from .ai_factory import create_openai, client_generation
 
 LOG_WAV=False
 OPENAI_MODEL='whisper-1'
@@ -101,9 +101,18 @@ class STTHandler(ZMQHandler):
     def get_stt_client(self):
         # Reuse connections within each worker, without sharing clients across threads.
         client = getattr(self._client_state, "client", None)
+        generation = client_generation()
+        if client is not None and self._client_state.generation is not generation:
+            self._client_state.client = None
+            try:
+                client.close()
+            except Exception:
+                logger.warning("Could not close superseded speech client")
+            client = None
         if client is None:
             client = create_openai()
             self._client_state.client = client
+            self._client_state.generation = generation
         return client
 
     def handle_zmq(self, device_id, protoname, protodata):
