@@ -68,7 +68,7 @@ class ChatSession:
         self._local_data = {}
 
     def add_history(self, role, message, history=None):
-        if not history:
+        if history is None:
             history = self._history
             self._total_volleys += 1
         if history and history[-1].get("role") == role:
@@ -77,7 +77,7 @@ class ChatSession:
         else:
             history.append({ "role": role, "content": message })
             if len(history) > self._max_history:
-                history = history[-self._max_history:]
+                history[:] = history[-self._max_history:]
 
     def is_empty(self):
         return len(self._history) == 0
