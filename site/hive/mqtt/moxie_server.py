@@ -10,6 +10,8 @@ import logging
 import base64
 import ssl
 import threading
+import os
+from pathlib import Path
 from .ai_factory import set_openai_key
 from .robot_credentials import RobotCredentials
 from .robot_data import RobotData
@@ -34,6 +36,37 @@ def now_ms():
     return time.time_ns() // 1_000_000
 
 logger = logging.getLogger(__name__)
+
+
+_CEREPROC_MAX_BYTES = 64 * 1024
+
+def get_optional_cereproc_license(device_id):
+    """Return an operator-provided license only for explicitly listed devices.
+
+    This is opt-in and does not provide, acquire or validate any license.
+    The broker must be private and enforce trusted device/topic access.
+    """
+    path = os.environ.get("OPENMOXIE_CEREPROC_LICENSE_FILE")
+    targets = {x.strip() for x in os.environ.get(
+        "OPENMOXIE_CEREPROC_DEVICE_IDS", "").split(",") if x.strip()}
+    if not path or not device_id or device_id not in targets or "*" in targets:
+        return None
+    try:
+        license_path = Path(path)
+        if not license_path.is_absolute() or not license_path.is_file():
+            raise ValueError("invalid license file")
+        with license_path.open("rb") as stream:
+            contents = stream.read(_CEREPROC_MAX_BYTES + 1)
+        if len(contents) > _CEREPROC_MAX_BYTES:
+            raise ValueError("oversized license file")
+        license_text = contents.decode("utf-8")
+        if not license_text.strip() or "\x00" in license_text:
+            raise ValueError("empty or invalid license text")
+        return license_text
+    except (OSError, UnicodeError, ValueError):
+        # Do not include paths, file contents or exceptions that might contain secrets.
+        logger.warning("Optional CereProc license is unavailable or malformed")
+        return None
 
 '''
 MoxieServer provides cloud services to client Moxies.  Because this is MQTT, services are
@@ -227,14 +260,17 @@ class MoxieServer:
                 elif csa.get("query") == "license":
                     # ROBOT IS ASKING FOR ANY LICENSES IT CAN USE (e.g. google speech)
                     req_id = csa.get('request_id')
+                    license_values = []
                     if _SHARE_GOOGLE_KEY and self._google_service_account:
                         logger.debug(f"Providing google speech credentials to {device_id}")
-                        self.send_command_to_bot_json(device_id, 'query_result', 
-                                                    { 'command': 'query_result', 'request_id': req_id, 'query': 'license',
-                                                    'license_values': [ 
-                                                        { 'id': 'google_speech', 'license': self._google_service_account}
-                                                        ]
-                                                        })
+                        license_values.append({ 'id': 'google_speech', 'license': self._google_service_account })
+                    cereproc_license = get_optional_cereproc_license(device_id)
+                    if cereproc_license is not None:
+                        license_values.append({'id': 'cereproc', 'license': cereproc_license})
+                    # A license query requires a response even when no license is available.
+                    self.send_command_to_bot_json(device_id, 'query_result',
+                                                { 'command': 'query_result', 'request_id': req_id, 'query': 'license',
+                                                  'license_values': license_values })
             elif 'mentor_behavior' in csa:
                 # MENTOR BEHAVIOR REPORT - Robot informing what user has done
                 self._worker_queue.submit(self.ingest_mentor_behavior, device_id, csa['mentor_behavior'])
