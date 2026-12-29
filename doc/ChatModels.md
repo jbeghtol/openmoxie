@@ -67,3 +67,27 @@ python -m unittest hive.test_chat_models -v
 
 The tests exercise reasoning and legacy request paths, summary model overrides,
 and the existing API-error fallback. API calls are mocked.
+
+## Optional OpenAI-compatible chat endpoint
+
+Operators who run their own compatible chat server can opt in by setting
+`OPENMOXIE_CHAT_BASE_URL` on the OpenMoxie server process to the trusted
+server's API base URL (for example, `http://localhost:1234/v1` for a local
+server or `http://host.docker.internal:1234/v1` where appropriate in Docker).
+Select a model ID actually available on that server in Single prompt chats.
+
+The configured OpenAI API key, organization, and project are not reused on
+this endpoint. If a separate endpoint requires an API key, set
+`OPENMOXIE_CHAT_API_KEY` independently, and use HTTPS. For a trusted local
+HTTP endpoint without authentication, a non-secret placeholder is provided;
+HTTP is unencrypted so use it only on a trusted local connection. Do not
+expose an unauthenticated local model server publicly. Never commit credentials.
+Chat prompts and summaries will go to the selected endpoint, so use only a
+trusted server that you are authorized to use for this data.
+
+This option affects chat and summarization only. The existing OpenAI STT
+configuration remains unchanged. The endpoint must implement OpenAI-compatible
+Chat Completions for the selected model; not every provider implements every
+parameter. Remove both optional environment variables to roll back to the
+original behavior. No model is bundled, and the real provider or robot has
+not been tested by the offline regression suite.
