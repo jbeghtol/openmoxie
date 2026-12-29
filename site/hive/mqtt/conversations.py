@@ -28,7 +28,7 @@ def supports_reasoning_none(model):
     name = _normalize_model(model)
     if re.match(r"^o[1-9]", name):
         return False
-    if "astra" in name or "gpt-6.1" in name:
+    if "astra" in name or "gpt-6.1" in name or name.startswith("gpt-6.2-sol"):
         return False
     # GPT-5+ / GPT-6 Luna & Sol accept none; excluded models returned above.
     return is_reasoning_chat_model(model)
