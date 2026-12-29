@@ -40,22 +40,23 @@ class STTSession:
     
     def perform(self):
         logger.info(f'Processing session_id {self._session_id} with {len(self._stream_bytes)} bytes')
-        buffer = io.BytesIO()
-        sf.write(
-            buffer,  # File-like object (None for bytes)
-            np.frombuffer(self._stream_bytes, dtype=np.int16),
-            16000,
-            format='WAV',
-            subtype='PCM_16'  # 16-bit PCM
-            )
-        wav_bytes = buffer.getvalue()
-        # Create proto response, send regardless
+        wav_bytes = None
+        # Create proto response before encoding so audio failures also return FINAL.
         resp = zmqSTTResponse()
         resp.uuid = self._session_id
         resp.type = resp.ResponseType.FINAL
         resp.timestamp = now_ms()
 
         try:
+            buffer = io.BytesIO()
+            sf.write(
+                buffer,  # File-like object (None for bytes)
+                np.frombuffer(self._stream_bytes, dtype=np.int16),
+                16000,
+                format='WAV',
+                subtype='PCM_16'  # 16-bit PCM
+                )
+            wav_bytes = buffer.getvalue()
             client = self._parent.get_stt_client()
             transcript = client.audio.transcriptions.create(
                 file=('test.wav', wav_bytes),
@@ -71,14 +72,14 @@ class STTSession:
             resp.end_timestamp = self._start_ts + int(max_end*1000)
             logger.info(f'STT-FINAL: {transcript.text}')
         except Exception as e:
-            logger.warning(f'Exception handling openAI request: {e}')
+            logger.warning(f'Exception handling STT request: {e}')
             resp.error_code = 66
             resp.error_message = str(e)
 
         # send response to device
         self._parent.zmq_reply(self._device_id, resp)
 
-        if LOG_WAV:
+        if LOG_WAV and wav_bytes is not None:
             logfile = f'{self._session_id}.wav'
             with open(logfile, 'wb') as f:
                 f.write(wav_bytes)

@@ -30,13 +30,13 @@ class STTTests(unittest.TestCase):
         self.addCleanup(factory_patch.stop)
         self.api = self.factory.return_value.audio.transcriptions.create
 
-    def transcribe(self, transcript=None, error=None):
+    def transcribe(self, transcript=None, error=None, audio_content=b"\x00\x00" * 16000):
         self.api.return_value = transcript
         self.api.side_effect = error
         session = STTSession(self.handler, "robot", "utterance")
         session.on_request(zmqSTTRequest(
             timestamp=10000,
-            audio_content=b"\x00\x00" * 16000,
+            audio_content=audio_content,
             uuid="utterance",
         ))
         session.perform()
@@ -92,6 +92,34 @@ class STTTests(unittest.TestCase):
             response = self.transcribe(error=RuntimeError("synthetic failure"))
         self.assertEqual(response.error_code, 66)
         self.assertEqual(response.error_message, "synthetic failure")
+
+    def test_odd_length_audio_still_sends_final_error(self):
+        # PCM16 samples require two bytes each; real NumPy rejects this input.
+        with self.assertLogs("hive.mqtt.zmq_stt_handler", level="WARNING"):
+            response = self.transcribe(audio_content=b"\x00")
+        self.assertEqual(response.error_code, 66)
+        self.assertTrue(response.error_message)
+        self.factory.assert_not_called()
+        self.api.assert_not_called()
+
+    def test_wav_encoding_failure_still_sends_final_error(self):
+        with patch.object(sf, "write", side_effect=RuntimeError("synthetic WAV failure")), \
+                self.assertLogs("hive.mqtt.zmq_stt_handler", level="WARNING"):
+            response = self.transcribe()
+        self.assertEqual(response.error_code, 66)
+        self.assertEqual(response.error_message, "synthetic WAV failure")
+        self.factory.assert_not_called()
+        self.api.assert_not_called()
+
+    def test_failed_encoding_does_not_write_debug_wav(self):
+        target = "hive.mqtt.zmq_stt_handler"
+        with patch.object(sf, "write", side_effect=RuntimeError("synthetic WAV failure")), \
+                patch(target + ".LOG_WAV", True), \
+                patch(target + ".open", create=True) as debug_open, \
+                self.assertLogs(target, level="WARNING"):
+            response = self.transcribe()
+        self.assertEqual(response.error_code, 66)
+        debug_open.assert_not_called()
 
     def test_client_reused_for_successive_phrases(self):
         for _ in range(2):
