@@ -7,7 +7,7 @@ import random
 import re
 import traceback
 from django.template import Template, Context
-from .ai_factory import create_openai
+from .ai_factory import create_chat_client
 from ..models import SinglePromptChat
 from .volley import Volley
 
@@ -237,7 +237,7 @@ class SingleContextChatSession(ChatSession):
             history = copy.deepcopy(self._history)
             self.add_history('user', speech, history)
         try:
-            client = create_openai()
+            client = create_chat_client()
             resp = client.chat.completions.create(
                         model=self._model,
                         messages=context + history,
@@ -267,7 +267,7 @@ class SingleContextChatSession(ChatSession):
                 model = self._model
             if not max_tokens:
                 max_tokens = self._max_tokens
-            client = create_openai()
+            client = create_chat_client()
             prompt = prompt_base if prompt_base else _DEFAULT_SUMMARY_PROMPT
             if append_transcript:
                 # Concatenate the chat history into a single string

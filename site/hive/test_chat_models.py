@@ -30,7 +30,7 @@ class ChatModelTests(unittest.TestCase):
         self.api.return_value = SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content="Hello, Moxie!"))]
         )
-        factory = patch.object(self.module, "create_openai", return_value=self.client)
+        factory = patch.object(self.module, "create_chat_client", return_value=self.client)
         factory.start()
         self.addCleanup(factory.stop)
 
