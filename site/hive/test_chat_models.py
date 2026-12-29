@@ -90,6 +90,28 @@ class ChatModelTests(unittest.TestCase):
                     {"max_tokens": 70, "temperature": 0.5},
                 )
 
+    def test_first_notify_driven_request_uses_temporary_history(self):
+        session = self.session("gpt-4o-mini")
+        context = [{"role": "system", "content": "Be brief."}]
+        session.next_response("I like turtles", context)
+        self.assertEqual(self.api.call_args.kwargs["messages"], context + [
+            {"role": "user", "content": "I like turtles"},
+        ])
+        self.assertEqual(session._history, [])
+        self.assertEqual(session.total_volleys, 0)
+
+    def test_history_limit_trims_live_and_supplied_lists_in_place(self):
+        for supplied in (False, True):
+            with self.subTest(supplied=supplied):
+                session = self.module.ChatSession(max_history=2)
+                history = [] if supplied else session._history
+                for role, text in [("user", "one"), ("assistant", "two"), ("user", "three")]:
+                    session.add_history(role, text, history if supplied else None)
+                self.assertEqual([item["content"] for item in history], ["two", "three"])
+                self.assertEqual(session.total_volleys, 0 if supplied else 3)
+                if supplied:
+                    self.assertEqual(session._history, [])
+
     def test_luna_conversation(self):
         context = [{"role": "system", "content": "Be friendly and brief."}]
         session = self.session("gpt-6-luna")
