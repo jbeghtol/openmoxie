@@ -48,6 +48,8 @@ Do take a look at the [Moxie Overview](doc/MoxieOverview.md) to learn more about
 
 Chat defaults to GPT-6 Luna. To change models or understand request parameters, see [Choosing a chat model](doc/ChatModels.md).
 
+If setup or connection fails, see [Troubleshooting](doc/Troubleshooting.md) before resetting Docker or the robot.
+
 # Slow Start
 
 Still reading?  Ah, yes.  You are my kind of people. If you want to tinker, change things, debug, or
