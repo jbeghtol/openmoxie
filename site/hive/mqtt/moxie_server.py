@@ -96,6 +96,7 @@ class MoxieServer:
         # Per-device MQTT session: config + ZMQ subscribe sent once per connection
         self._device_sessions = {}
         self._session_lock = threading.Lock()
+        self._db_session_lock = threading.Lock()
         self.update_from_database()
 
     # Connect to the broker - the jwt stuff left in place, but isn't required
@@ -179,13 +180,12 @@ class MoxieServer:
                 # never get config / ZMQ subscribe again after sleep/wake.
                 device_id = match.group(2)
                 ip_addr = match.group(1)
-                self._worker_queue.submit(
-                    self.provision_device_session, device_id, f"sys:{ip_addr}", True
-                )
+                self._queue_connection(device_id, f"sys:{ip_addr}", force=True)
                 return
             device_id = self._match_disconnect_device(line)
             if device_id:
-                self._worker_queue.submit(self.on_device_disconnect, device_id)
+                token = self._reserve_event(device_id, disconnect=True)
+                self._worker_queue.submit(self.on_device_disconnect, device_id, token)
             elif 'd_' in line:
                 # Help catch future Mosquitto phrasing changes
                 logger.debug(f'Unhandled broker log (N): {line}')
@@ -288,30 +288,45 @@ class MoxieServer:
         sub = ProtoSubscribe()
         sub.protos.append('embodied.perception.audio.zmqSTTRequest')
         sub.timestamp = now_ms()
-        self.send_zmq_to_bot(device_id, sub)
-        logger.debug(f'Sent ZMQ STT subscribe to {device_id}')
+        return self.send_zmq_to_bot(device_id, sub)
 
-    def _session_busy_or_done(self, device_id):
+    def _reserve_event(self, device_id, force=False, disconnect=False):
+        # Reserve in callback order, before worker scheduling can reorder events.
         with self._session_lock:
-            return device_id in self._device_sessions
+            current = self._device_sessions.get(device_id)
+            if current and not (force or disconnect or current.get('disconnect')):
+                return None
+            token = object()
+            self._device_sessions[device_id] = {
+                'token': token, 'provisioned': False, 'disconnect': disconnect
+            }
+            return token
+
+    def _queue_connection(self, device_id, reason, force=False):
+        token = self._reserve_event(device_id, force=force)
+        if token is not None:
+            self._worker_queue.submit(self.provision_device_session, device_id, reason, force, token)
 
     def _session_is_current(self, device_id, token):
         with self._session_lock:
             sess = self._device_sessions.get(device_id)
             return sess is not None and sess['token'] is token
 
-    def _clear_device_session(self, device_id):
-        with self._session_lock:
-            self._device_sessions.pop(device_id, None)
+    def on_device_disconnect(self, device_id, token=None):
+        if token is None:
+            token = self._reserve_event(device_id, disconnect=True)
+        # Serialize cache mutations without blocking MQTT callbacks on DB I/O.
+        with self._db_session_lock:
+            if not self._session_is_current(device_id, token):
+                return
+            try:
+                self._robot_data.db_release(device_id)
+            finally:
+                with self._session_lock:
+                    if self._device_sessions.get(device_id, {}).get('token') is token:
+                        del self._device_sessions[device_id]
 
-    # NOTE: Called from worker thread pool
-    def on_device_disconnect(self, device_id):
-        self._clear_device_session(device_id)
-        self._robot_data.db_release(device_id)
-        logger.info(f'Moxie DISCONNECTED {device_id}')
-
-    # NOTE: Called from worker thread pool
-    def provision_device_session(self, device_id, reason="connect", force=False):
+    def provision_device_session(self, device_id, reason="connect", force=False, token=None):
         """Send config + ZMQ subscribe once per MQTT connection (with retries).
 
         force=True is used for $SYS connect so a reconnect after a missed
@@ -319,35 +334,43 @@ class MoxieServer:
         any in-flight one; a disconnect cancels it. Each run holds a token and
         stops as soon as its session is no longer the current one.
         """
-        token = object()
-        with self._session_lock:
-            if device_id in self._device_sessions and not force:
+        if token is None:
+            token = self._reserve_event(device_id, force=force)
+            if token is None:
                 return
-            self._device_sessions[device_id] = {'token': token, 'provisioned': False}
 
         try:
+            accepted = False  # Local Paho acceptance only, not robot receipt.
             logger.info(f'Moxie session provision {device_id} ({reason})')
-            # Ensure map slot exists so concurrent check_device_connect won't
-            # also try to start a first-time connect race.
-            self._robot_data.connect_init_needed(device_id)
-            self._robot_data.db_connect(device_id)
+            with self._db_session_lock:
+                if not self._session_is_current(device_id, token):
+                    return
+                self._robot_data.connect_init_needed(device_id)
+                self._robot_data.db_connect(device_id)
             for attempt, delay in enumerate(_SESSION_PROVISION_DELAYS_SEC, start=1):
                 time.sleep(delay)
                 if not self._session_is_current(device_id, token):
                     logger.info(f'Session provision for {device_id} cancelled (disconnected or superseded)')
                     return
-                self.send_config_to_bot_json(
+                config = self.send_config_to_bot_json(
                     device_id, self._robot_data.get_config(device_id)
                 )
-                self.send_zmq_subscribe(device_id)
-                logger.info(
-                    f'Sent config + ZMQ subscribe to {device_id} '
-                    f'(attempt {attempt}/{len(_SESSION_PROVISION_DELAYS_SEC)})'
-                )
+                # A disconnect or takeover can arrive during the first publish.
+                if not self._session_is_current(device_id, token):
+                    return
+                subscription = self.send_zmq_subscribe(device_id)
+                if config.rc == subscription.rc == mqtt.MQTT_ERR_SUCCESS:
+                    accepted = True
+                else:
+                    logger.warning("Provision attempt %d rejected: config=%s subscribe=%s",
+                                   attempt, config.rc, subscription.rc)
             with self._session_lock:
                 sess = self._device_sessions.get(device_id)
                 if sess is not None and sess['token'] is token:
-                    sess['provisioned'] = True
+                    if accepted:
+                        sess['provisioned'] = True
+                    else:
+                        del self._device_sessions[device_id]  # Allow traffic to retry.
         except Exception:
             logging.exception(f'Error provisioning session for {device_id}')
             # Drop our session so a later event can retry provisioning
@@ -365,21 +388,7 @@ class MoxieServer:
 
     # Fallback when we missed $SYS connect but the robot is sending traffic
     def check_device_connect(self, device_id, info="Missing"):
-        if self._session_busy_or_done(device_id):
-            return
-        if self._robot_data.connect_init_needed(device_id):
-            logger.info(f"Unconnected robot {device_id} location {info}.  Connecting now.")
-            self._worker_queue.submit(
-                self.provision_device_session, device_id, info, False
-            )
-        else:
-            # Known in DB cache but this MQTT connection never got config/ZMQ
-            logger.info(
-                f"Robot {device_id} online without session provision ({info}).  Provisioning now."
-            )
-            self._worker_queue.submit(
-                self.provision_device_session, device_id, info, False
-            )
+        self._queue_connection(device_id, info)
 
     # Moxie reporting its own state information
     def on_device_state(self, device_id, msg):
@@ -405,7 +414,7 @@ class MoxieServer:
 
     # Send Moxie its configuration data
     def send_config_to_bot_json(self, device_id, payload: dict):
-        self._client.publish(f"/devices/{device_id}/config", payload=json.dumps(payload))
+        return self._client.publish(f"/devices/{device_id}/config", payload=json.dumps(payload))
 
     # Send a Command (JSON) to Moxie
     def send_command_to_bot_json(self, device_id, command, payload: dict):
@@ -414,7 +423,7 @@ class MoxieServer:
     # Send a binary ZMQ message to Moxie
     def send_zmq_to_bot(self, device_id, msgobject):
         payload = (msgobject.DESCRIPTOR.full_name + ":").encode('utf-8') + msgobject.SerializeToString()
-        self._client.publish(f"/devices/{device_id}/commands/zmq", payload=payload)
+        return self._client.publish(f"/devices/{device_id}/commands/zmq", payload=payload)
 
     # Send Telehealth message to Moxie
     def send_telehealth(self, device_id, msg):
